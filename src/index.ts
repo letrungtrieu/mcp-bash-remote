@@ -6,6 +6,10 @@ import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import {
+  startTailscaleFunnel,
+  type TailscaleFunnelHandle,
+} from "./tailscale.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,6 +19,10 @@ const MCP_SECRET =
   process.env.MCP_SECRET ?? crypto.randomBytes(24).toString("hex");
 const CMD_TIMEOUT_MS = Number(process.env.CMD_TIMEOUT_MS ?? 15_000);
 const LOG_OUTPUT = process.env.LOG_OUTPUT === "1";
+const TAILSCALE_FUNNEL =
+  process.env.TAILSCALE_FUNNEL !== "0" &&
+  process.env.TAILSCALE_FUNNEL !== "false";
+const TAILSCALE_HTTPS_PORT = Number(process.env.TAILSCALE_HTTPS_PORT ?? 443);
 const MAX_OUTPUT_CHARS = 30_000;
 
 let callSeq = 0;
@@ -162,6 +170,7 @@ app.post(MCP_PATH, async (req, res) => {
   const server = createMcpServer();
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
+    enableJsonResponse: true,
   });
 
   res.on("close", () => {
@@ -195,7 +204,84 @@ const methodNotAllowed: express.RequestHandler = (_req, res) => {
 app.get(MCP_PATH, methodNotAllowed);
 app.delete(MCP_PATH, methodNotAllowed);
 
-app.listen(PORT, "127.0.0.1", () => {
+let funnel: TailscaleFunnelHandle | null = null;
+let shuttingDown = false;
+
+const httpServer = app.listen(PORT, "127.0.0.1", () => {
   console.log(`Workspace : ${WORKSPACE_DIR}`);
   console.log(`Local URL : http://127.0.0.1:${PORT}${MCP_PATH}`);
+
+  if (!TAILSCALE_FUNNEL) {
+    console.log(
+      `${color.dim}[${ts()}] • Tailscale Funnel disabled (TAILSCALE_FUNNEL=0)${color.reset}`
+    );
+    return;
+  }
+
+  console.log(
+    `${color.dim}[${ts()}]${color.reset} ${color.yellow}• Binding Tailscale Funnel (https:${TAILSCALE_HTTPS_PORT} -> 127.0.0.1:${PORT})...${color.reset}`
+  );
+
+  funnel = startTailscaleFunnel({
+    port: PORT,
+    httpsPort: TAILSCALE_HTTPS_PORT,
+    onReady: (publicOrigin) => {
+      console.log(
+        `${color.dim}[${ts()}]${color.reset} ${color.green}✓ Tailscale Funnel ready${color.reset}`
+      );
+      console.log(`Public URL: ${publicOrigin}${MCP_PATH}`);
+    },
+    onLog: (line) => {
+      console.log(`${color.dim}[tailscale] ${line}${color.reset}`);
+    },
+    onError: (line) => {
+      console.error(`${color.red}[tailscale] ${line}${color.reset}`);
+    },
+    onExit: (code, signal) => {
+      if (shuttingDown) return;
+      const cleanExit =
+        code === 0 || signal === "SIGINT" || signal === "SIGTERM";
+      if (!cleanExit) {
+        console.error(
+          `${color.dim}[${ts()}]${color.reset} ${color.red}✗ Tailscale Funnel exited unexpectedly (code=${code}, signal=${signal})${color.reset}`
+        );
+      }
+      void shutdown("tailscale-exit", cleanExit ? 0 : (code ?? 1));
+    },
+  });
+});
+httpServer.keepAliveTimeout = 95_000;
+httpServer.headersTimeout = 100_000;
+
+async function shutdown(reason: string, exitCode = 0): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  console.log(
+    `\n${color.dim}[${ts()}]${color.reset} ${color.yellow}• Shutting down (${reason})...${color.reset}`
+  );
+
+  const forceExit = setTimeout(() => {
+    process.exit(exitCode);
+  }, 4000);
+  forceExit.unref();
+
+  if (funnel) {
+    await funnel.stop();
+    funnel = null;
+  }
+
+  httpServer.closeAllConnections?.();
+  httpServer.close(() => {
+    clearTimeout(forceExit);
+    process.exit(exitCode);
+  });
+}
+
+process.on("SIGINT", () => {
+  void shutdown("SIGINT", 0);
+});
+
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM", 0);
 });
