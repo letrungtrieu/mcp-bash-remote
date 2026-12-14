@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import express from "express";
@@ -10,19 +11,78 @@ import {
   startTailscaleFunnel,
   type TailscaleFunnelHandle,
 } from "./tailscale.js";
+import {
+  createOAuthBundle,
+  type MountedOAuthBundle,
+  type StaticOAuthClientConfig,
+} from "./oauth.js";
 
 const execFileAsync = promisify(execFile);
 
-const PORT = Number(process.env.PORT ?? 8767);
-const WORKSPACE_DIR = path.resolve(process.env.WORKSPACE_DIR ?? process.cwd());
-const MCP_SECRET =
-  process.env.MCP_SECRET ?? crypto.randomBytes(24).toString("hex");
-const CMD_TIMEOUT_MS = Number(process.env.CMD_TIMEOUT_MS ?? 15_000);
-const LOG_OUTPUT = process.env.LOG_OUTPUT === "1";
+function envStr(name: string): string | undefined {
+  const val = process.env[name]?.trim();
+  return val ? val : undefined;
+}
+
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = envStr(name);
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+function envCsv(name: string): string[] {
+  const raw = envStr(name);
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+const PORT = envPositiveInt("PORT", 8767);
+const rawWorkspaceDir = envStr("WORKSPACE_DIR");
+const WORKSPACE_DIR = path.resolve(
+  rawWorkspaceDir
+    ? rawWorkspaceDir.replace(/^~(?=$|\/)/, os.homedir())
+    : os.homedir()
+);
+const CMD_TIMEOUT_MS = envPositiveInt("CMD_TIMEOUT_MS", 15_000);
+const LOG_OUTPUT = envStr("LOG_OUTPUT") === "1";
 const TAILSCALE_FUNNEL =
-  process.env.TAILSCALE_FUNNEL !== "0" &&
-  process.env.TAILSCALE_FUNNEL !== "false";
-const TAILSCALE_HTTPS_PORT = Number(process.env.TAILSCALE_HTTPS_PORT ?? 443);
+  envStr("TAILSCALE_FUNNEL") !== "0" &&
+  envStr("TAILSCALE_FUNNEL") !== "false";
+const TAILSCALE_HTTPS_PORT = envPositiveInt("TAILSCALE_HTTPS_PORT", 443);
+
+const rawAuthMode = (envStr("AUTH_MODE") ?? "oauth").toLowerCase();
+if (rawAuthMode !== "oauth" && rawAuthMode !== "secret") {
+  console.error(
+    `Invalid AUTH_MODE=${JSON.stringify(rawAuthMode)}. Expected "oauth" or "secret".`
+  );
+  process.exit(1);
+}
+const AUTH_MODE: "oauth" | "secret" = rawAuthMode;
+
+const MCP_SECRET =
+  envStr("MCP_SECRET") ?? crypto.randomBytes(24).toString("hex");
+const PUBLIC_ORIGIN = envStr("PUBLIC_ORIGIN")?.replace(/\/+$/, "");
+const OAUTH_PASSWORD = envStr("OAUTH_PASSWORD");
+const OAUTH_STATE_FILE = path.resolve(
+  envStr("OAUTH_STATE_FILE") ?? path.join(process.cwd(), ".oauth-state.json")
+);
+const OAUTH_ALLOWED_REDIRECT_ORIGINS = envCsv("OAUTH_ALLOWED_REDIRECT_ORIGINS");
+const OAUTH_ACCESS_TOKEN_TTL_SEC = envPositiveInt(
+  "OAUTH_ACCESS_TOKEN_TTL_SEC",
+  3600
+);
+const OAUTH_REFRESH_TOKEN_TTL_SEC = envPositiveInt(
+  "OAUTH_REFRESH_TOKEN_TTL_SEC",
+  30 * 24 * 60 * 60
+);
+const OAUTH_CLIENT_ID = envStr("OAUTH_CLIENT_ID");
+const OAUTH_CLIENT_SECRET = envStr("OAUTH_CLIENT_SECRET");
+const OAUTH_CLIENT_REDIRECT_URIS = envCsv("OAUTH_CLIENT_REDIRECT_URIS");
+
 const MAX_OUTPUT_CHARS = 30_000;
 
 let callSeq = 0;
@@ -56,20 +116,35 @@ function truncate(text: string): string {
 }
 
 function createMcpServer(): McpServer {
-  const server = new McpServer({
-    name: "mcp-bash-remote",
-    version: "1.0.0",
-  });
-
-  server.tool(
-    "bash",
-    `Run a bash command inside the local project workspace (${WORKSPACE_DIR}). Use this to inspect files, search with rg/grep, or check git status.`,
+  const server = new McpServer(
     {
-      command: z.string().min(1).describe("The bash command to execute"),
-      subdir: z
-        .string()
-        .optional()
-        .describe("Optional relative subdirectory inside the workspace"),
+      name: "mcp-bash-remote",
+      version: "1.0.0",
+    },
+    {
+      instructions: `Remote bash workspace server anchored at ${WORKSPACE_DIR}. Provides shell access inside the local workspace for inspecting files, searching code, checking git state, and running developer commands. Prefer read-only inspection commands unless the user explicitly asks to modify files or run mutating commands.`,
+    }
+  );
+
+  server.registerTool(
+    "bash",
+    {
+      title: "Run Bash Command",
+      description: `Run a bash command inside the local project workspace (${WORKSPACE_DIR}). Use this to inspect files, search with rg/grep, check git status, or execute build/test commands.`,
+      inputSchema: {
+        command: z.string().min(1).describe("The bash command to execute"),
+        subdir: z
+          .string()
+          .optional()
+          .describe("Optional relative subdirectory inside the workspace"),
+      },
+      annotations: {
+        title: "Run Bash Command",
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ command, subdir }) => {
       const id = ++callSeq;
@@ -155,9 +230,113 @@ function createMcpServer(): McpServer {
 }
 
 const app = express();
+// Behind Tailscale Funnel / reverse proxy on loopback, trust 1 proxy hop for express-rate-limit.
+app.set("trust proxy", 1);
 app.use(express.json({ limit: "1mb" }));
 
-const MCP_PATH = `/mcp/${MCP_SECRET}`;
+const MCP_PATH = AUTH_MODE === "oauth" ? "/mcp" : `/mcp/${MCP_SECRET}`;
+
+// Lightweight CORS handler for browser-based MCP clients (e.g. MCP Inspector)
+const mcpCors: express.RequestHandler = (req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version"
+  );
+  res.setHeader(
+    "Access-Control-Expose-Headers",
+    "WWW-Authenticate, Mcp-Session-Id"
+  );
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
+};
+
+let oauthBundle: MountedOAuthBundle | null = null;
+
+function buildStaticClientConfig(): StaticOAuthClientConfig | undefined {
+  if (!OAUTH_CLIENT_ID) return undefined;
+  if (OAUTH_CLIENT_REDIRECT_URIS.length === 0) {
+    console.warn(
+      `${color.yellow}[${ts()}] ! OAUTH_CLIENT_ID is set without OAUTH_CLIENT_REDIRECT_URIS; static client authorization will reject unregistered redirect URIs.${color.reset}`
+    );
+  }
+  return {
+    clientId: OAUTH_CLIENT_ID,
+    clientSecret: OAUTH_CLIENT_SECRET,
+    redirectUris: OAUTH_CLIENT_REDIRECT_URIS,
+  };
+}
+
+function initializeOAuth(origin: string): MountedOAuthBundle {
+  oauthBundle = createOAuthBundle({
+    issuerOrigin: origin,
+    mcpPath: MCP_PATH,
+    stateFilePath: OAUTH_STATE_FILE,
+    password: OAUTH_PASSWORD,
+    allowedRedirectOrigins: OAUTH_ALLOWED_REDIRECT_ORIGINS,
+    accessTokenTtlSec: OAUTH_ACCESS_TOKEN_TTL_SEC,
+    refreshTokenTtlSec: OAUTH_REFRESH_TOKEN_TTL_SEC,
+    staticClient: buildStaticClientConfig(),
+    log: (msg) => {
+      if (msg.includes("\n")) {
+        console.log(`${color.yellow}${msg}${color.reset}`);
+      } else {
+        console.log(`${color.dim}[${ts()}]${color.reset} ${msg}`);
+      }
+    },
+  });
+  return oauthBundle;
+}
+
+if (AUTH_MODE === "oauth") {
+  if (PUBLIC_ORIGIN) {
+    initializeOAuth(PUBLIC_ORIGIN);
+  } else if (!TAILSCALE_FUNNEL) {
+    initializeOAuth(`http://127.0.0.1:${PORT}`);
+  }
+
+  // Delegate OAuth endpoints (/.well-known/*, /register, /authorize, /token, /revoke, /oauth/consent)
+  // dynamically so Tailscale Funnel can supply publicOrigin right after startup.
+  app.use((req, res, next) => {
+    if (req.path === MCP_PATH) {
+      next();
+      return;
+    }
+    if (!oauthBundle) {
+      res.status(503).json({
+        error: "temporarily_unavailable",
+        error_description: "OAuth server is waiting for Tailscale Funnel public origin.",
+      });
+      return;
+    }
+    oauthBundle.authRouter(req, res, next);
+  });
+}
+
+const requireOAuthIfEnabled: express.RequestHandler = (req, res, next) => {
+  if (AUTH_MODE !== "oauth") {
+    next();
+    return;
+  }
+  if (!oauthBundle) {
+    res.status(503).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: "Server is waiting for Tailscale Funnel public origin.",
+      },
+      id: null,
+    });
+    return;
+  }
+  oauthBundle.bearerAuthMiddleware(req, res, next);
+};
+
+app.use(MCP_PATH, mcpCors, requireOAuthIfEnabled);
 
 app.post(MCP_PATH, async (req, res) => {
   const method = (req.body as { method?: string } | undefined)?.method;
@@ -209,7 +388,17 @@ let shuttingDown = false;
 
 const httpServer = app.listen(PORT, "127.0.0.1", () => {
   console.log(`Workspace : ${WORKSPACE_DIR}`);
+  if (AUTH_MODE === "oauth") {
+    const consentMode = OAUTH_PASSWORD ? "OAUTH_PASSWORD" : "Terminal OTP";
+    console.log(`Auth mode : oauth (${consentMode})`);
+    console.log(`OAuth DB  : ${OAUTH_STATE_FILE}`);
+  } else {
+    console.log(`Auth mode : secret (URL path token)`);
+  }
   console.log(`Local URL : http://127.0.0.1:${PORT}${MCP_PATH}`);
+  if (PUBLIC_ORIGIN) {
+    console.log(`Public URL: ${PUBLIC_ORIGIN}${MCP_PATH}`);
+  }
 
   if (!TAILSCALE_FUNNEL) {
     console.log(
@@ -226,10 +415,15 @@ const httpServer = app.listen(PORT, "127.0.0.1", () => {
     port: PORT,
     httpsPort: TAILSCALE_HTTPS_PORT,
     onReady: (publicOrigin) => {
+      if (AUTH_MODE === "oauth" && !oauthBundle) {
+        initializeOAuth(publicOrigin);
+      }
       console.log(
         `${color.dim}[${ts()}]${color.reset} ${color.green}✓ Tailscale Funnel ready${color.reset}`
       );
-      console.log(`Public URL: ${publicOrigin}${MCP_PATH}`);
+      if (!PUBLIC_ORIGIN) {
+        console.log(`Public URL: ${publicOrigin}${MCP_PATH}`);
+      }
     },
     onLog: (line) => {
       console.log(`${color.dim}[tailscale] ${line}${color.reset}`);
