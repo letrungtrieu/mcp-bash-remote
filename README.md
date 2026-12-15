@@ -66,7 +66,8 @@ Khi khởi chạy ở chế độ mặc định (`AUTH_MODE=oauth`), server lắ
 | `OAUTH_PASSWORD` | Chuỗi ký tự | Bỏ trống (Terminal OTP) | Mật khẩu cố định cho trang Consent `/authorize`. |
 | `OAUTH_STATE_FILE` | Đường dẫn file JSON | `./.oauth-state.json` | File lưu DCR clients và tokens (quyền `0600`). |
 | `OAUTH_ALLOWED_REDIRECT_ORIGINS` | Danh sách URL, cách nhau dấu phẩy | Rỗng | Origin/prefix `redirect_uri` cho phép thêm ngoài Google Gemini & loopback. |
-| `OAUTH_ACCESS_TOKEN_TTL_SEC` | Số nguyên (giây) | `3600` | Thời hạn sống của OAuth `access_token` (1 giờ). |
+| `OAUTH_ACCESS_TOKEN_TTL_SEC` | Số nguyên (giây) | `3600` | Thời hạn sống của OAuth `access_token` (mặc định 1 giờ; personal MCP nên tăng lên 7–30 ngày). |
+| `OAUTH_ACCESS_TOKEN_GRACE_SEC` | Số nguyên không âm (giây) | `120` | Khoảng đệm chấp nhận `access_token` vừa hết hạn để tránh `401` do độ trễ sync cluster. |
 | `OAUTH_REFRESH_TOKEN_TTL_SEC` | Số nguyên (giây) | `2592000` | Thời hạn sống của OAuth `refresh_token` (30 ngày, tự gia hạn khi refresh). |
 | `OAUTH_CLIENT_ID` | Chuỗi ký tự | Bỏ trống | Client ID tĩnh (chế độ Manual Client Registration). |
 | `OAUTH_CLIENT_SECRET` | Chuỗi ký tự | Bỏ trống | Client Secret tĩnh đi kèm `OAUTH_CLIENT_ID`. |
@@ -143,9 +144,9 @@ Khi khởi chạy ở chế độ mặc định (`AUTH_MODE=oauth`), server lắ
   OAUTH_ALLOWED_REDIRECT_ORIGINS=https://claude.ai,https://chatgpt.com
   ```
 
-##### `OAUTH_ACCESS_TOKEN_TTL_SEC` & `OAUTH_REFRESH_TOKEN_TTL_SEC`
-- **Mặc định:** `3600` (1 giờ) và `2592000` (30 ngày)
-- **Chi tiết:** Thời hạn của access token và refresh token. Khi Gemini làm mới token qua `grant_type=refresh_token`, server giữ nguyên `refresh_token` cũ và gia hạn thêm `OAUTH_REFRESH_TOKEN_TTL_SEC` giây (đúng khuyến nghị **Persistent Linking** của Google).
+##### `OAUTH_ACCESS_TOKEN_TTL_SEC`, `OAUTH_ACCESS_TOKEN_GRACE_SEC` & `OAUTH_REFRESH_TOKEN_TTL_SEC`
+- **Mặc định:** `3600` (1 giờ), `120` (2 phút grace), và `2592000` (30 ngày).
+- **Chi tiết:** Thời hạn của access token và refresh token. Với personal MCP chạy trên máy cá nhân qua Tailscale Funnel, nên tăng `OAUTH_ACCESS_TOKEN_TTL_SEC` (ví dụ `2592000` = 30 ngày) để tránh lỗi refresh khi máy sleep/tắt. Khi Gemini làm mới token qua `grant_type=refresh_token`, server giữ nguyên `refresh_token` cũ và gia hạn thêm `OAUTH_REFRESH_TOKEN_TTL_SEC` giây (đúng khuyến nghị **Persistent Linking** của Google). `OAUTH_ACCESS_TOKEN_GRACE_SEC` giúp tránh `401` giả khi các node Google còn giữ token cũ vừa quá hạn vài giây.
 
 ##### `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, `OAUTH_CLIENT_REDIRECT_URIS`
 - **Mặc định:** Không đặt (dùng DCR tự động)

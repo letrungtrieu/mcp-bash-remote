@@ -31,6 +31,13 @@ function envPositiveInt(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
+function envNonNegativeInt(name: string, fallback: number): number {
+  const raw = envStr(name);
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallback;
+}
+
 function envCsv(name: string): string[] {
   const raw = envStr(name);
   if (!raw) return [];
@@ -74,6 +81,10 @@ const OAUTH_ALLOWED_REDIRECT_ORIGINS = envCsv("OAUTH_ALLOWED_REDIRECT_ORIGINS");
 const OAUTH_ACCESS_TOKEN_TTL_SEC = envPositiveInt(
   "OAUTH_ACCESS_TOKEN_TTL_SEC",
   3600
+);
+const OAUTH_ACCESS_TOKEN_GRACE_SEC = envNonNegativeInt(
+  "OAUTH_ACCESS_TOKEN_GRACE_SEC",
+  120
 );
 const OAUTH_REFRESH_TOKEN_TTL_SEC = envPositiveInt(
   "OAUTH_REFRESH_TOKEN_TTL_SEC",
@@ -236,6 +247,111 @@ app.use(express.json({ limit: "1mb" }));
 
 const MCP_PATH = AUTH_MODE === "oauth" ? "/mcp" : `/mcp/${MCP_SECRET}`;
 
+function isOAuthDiagnosticPath(reqPath: string): boolean {
+  return (
+    reqPath.startsWith("/.well-known/") ||
+    reqPath === "/register" ||
+    reqPath === "/authorize" ||
+    reqPath === "/token" ||
+    reqPath === "/revoke" ||
+    reqPath === "/oauth/consent"
+  );
+}
+
+function extractSafeErrorSummary(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.error === "string") {
+    const desc =
+      typeof obj.error_description === "string" && obj.error_description
+        ? `: ${obj.error_description}`
+        : "";
+    return `${obj.error}${desc}`.slice(0, 160);
+  }
+  if (obj.error && typeof obj.error === "object") {
+    const rpcErr = obj.error as Record<string, unknown>;
+    const code = rpcErr.code !== undefined ? `[${String(rpcErr.code)}] ` : "";
+    const msg = typeof rpcErr.message === "string" ? rpcErr.message : "";
+    const combined = `${code}${msg}`.trim();
+    return combined ? combined.slice(0, 160) : undefined;
+  }
+  return undefined;
+}
+
+function getAuthSchemeTag(authHeader: string | undefined): string {
+  if (!authHeader) return "none";
+  const spaceIdx = authHeader.indexOf(" ");
+  const scheme = (spaceIdx === -1 ? authHeader : authHeader.slice(0, spaceIdx)).trim();
+  return scheme || "unknown";
+}
+
+// Diagnostic HTTP logger for OAuth lifecycle requests and all non-2xx responses.
+// Never logs tokens, secrets, authorization codes, or passcodes.
+app.use((req, res, next) => {
+  const startedAt = performance.now();
+  // Capture full path before nested routers strip mount prefixes from req.path.
+  const reqPath = req.path;
+  let errorSummary: string | undefined;
+
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (res.statusCode >= 400) {
+      errorSummary = extractSafeErrorSummary(body);
+    }
+    return origJson(body);
+  }) as typeof res.json;
+
+  res.on("finish", () => {
+    const status = res.statusCode;
+    const isOAuthPath = isOAuthDiagnosticPath(reqPath);
+    const isError = status >= 400;
+    if (!isError && !isOAuthPath) return;
+
+    const ms = Math.round(performance.now() - startedAt);
+    const safePath = AUTH_MODE === "secret" && reqPath === MCP_PATH ? "/mcp/<secret>" : reqPath;
+    const uaRaw = req.get("user-agent") ?? "";
+    const ua = uaRaw.length > 48 ? `${uaRaw.slice(0, 48)}...` : uaRaw;
+
+    const details: string[] = [`${ms}ms`];
+    const body =
+      req.body && typeof req.body === "object"
+        ? (req.body as Record<string, unknown>)
+        : undefined;
+    if (reqPath === "/token" && typeof body?.grant_type === "string") {
+      details.push(`grant=${body.grant_type}`);
+    }
+    if (reqPath === "/revoke" && typeof body?.token_type_hint === "string") {
+      details.push(`hint=${body.token_type_hint}`);
+    }
+    const authTag = getAuthSchemeTag(req.headers.authorization);
+    if (authTag !== "none" || reqPath === MCP_PATH || reqPath === "/token" || reqPath === "/revoke") {
+      details.push(`auth=${authTag}`);
+    }
+    if (ua) {
+      details.push(`ua=${JSON.stringify(ua)}`);
+    }
+    if (errorSummary) {
+      details.push(`err=${JSON.stringify(errorSummary)}`);
+    }
+
+    const isExpected405 = status === 405 && reqPath === MCP_PATH;
+    const badge =
+      isError && !isExpected405
+        ? `${color.red}✗ HTTP${color.reset}`
+        : `${color.dim}• HTTP${color.reset}`;
+    const statusText =
+      isError && !isExpected405
+        ? `${color.red}${status}${color.reset}`
+        : `${color.dim}${status}${color.reset}`;
+
+    console.log(
+      `${color.dim}[${ts()}]${color.reset} ${badge} ${req.method} ${safePath} -> ${statusText} ${color.dim}(${details.join(", ")})${color.reset}`
+    );
+  });
+
+  next();
+});
+
 // Lightweight CORS handler for browser-based MCP clients (e.g. MCP Inspector)
 const mcpCors: express.RequestHandler = (req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -279,6 +395,7 @@ function initializeOAuth(origin: string): MountedOAuthBundle {
     password: OAUTH_PASSWORD,
     allowedRedirectOrigins: OAUTH_ALLOWED_REDIRECT_ORIGINS,
     accessTokenTtlSec: OAUTH_ACCESS_TOKEN_TTL_SEC,
+    accessTokenGraceSec: OAUTH_ACCESS_TOKEN_GRACE_SEC,
     refreshTokenTtlSec: OAUTH_REFRESH_TOKEN_TTL_SEC,
     staticClient: buildStaticClientConfig(),
     log: (msg) => {
@@ -392,6 +509,9 @@ const httpServer = app.listen(PORT, "127.0.0.1", () => {
     const consentMode = OAUTH_PASSWORD ? "OAUTH_PASSWORD" : "Terminal OTP";
     console.log(`Auth mode : oauth (${consentMode})`);
     console.log(`OAuth DB  : ${OAUTH_STATE_FILE}`);
+    console.log(
+      `OAuth TTL : access=${OAUTH_ACCESS_TOKEN_TTL_SEC}s (+${OAUTH_ACCESS_TOKEN_GRACE_SEC}s grace), refresh=${OAUTH_REFRESH_TOKEN_TTL_SEC}s`
+    );
   } else {
     console.log(`Auth mode : secret (URL path token)`);
   }

@@ -54,6 +54,7 @@ export interface OAuthSetupOptions {
   password?: string;
   allowedRedirectOrigins: string[];
   accessTokenTtlSec: number;
+  accessTokenGraceSec?: number;
   refreshTokenTtlSec: number;
   staticClient?: StaticOAuthClientConfig;
   log?: (message: string) => void;
@@ -246,10 +247,12 @@ function redirectUriMatches(requested: string, registered: string): boolean {
 
 class LocalOAuthStateStore {
   private readonly filePath: string;
+  private readonly accessTokenGraceSec: number;
   private state: PersistedOAuthState;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, accessTokenGraceSec = 0) {
     this.filePath = filePath;
+    this.accessTokenGraceSec = Math.max(0, Math.floor(accessTokenGraceSec));
     this.state = this.load();
     this.pruneExpired();
   }
@@ -309,7 +312,7 @@ class LocalOAuthStateStore {
     const nowSec = Math.floor(Date.now() / 1000);
     let dirty = false;
     for (const [token, rec] of Object.entries(this.state.accessTokens)) {
-      if (rec.expiresAt <= nowSec) {
+      if (rec.expiresAt + this.accessTokenGraceSec <= nowSec) {
         delete this.state.accessTokens[token];
         dirty = true;
       }
@@ -585,7 +588,14 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
   const isHttps = issuerUrl.protocol === "https:";
   const log = options.log ?? console.log;
 
-  const store = new LocalOAuthStateStore(options.stateFilePath);
+  const accessTokenGraceSec = Math.max(
+    0,
+    Math.floor(options.accessTokenGraceSec ?? 120)
+  );
+  const store = new LocalOAuthStateStore(
+    options.stateFilePath,
+    accessTokenGraceSec
+  );
   const pendingConsents = new Map<string, PendingConsent>();
   const authCodes = new Map<string, AuthCodeRecord>();
 
@@ -770,20 +780,32 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
       authCodes.delete(authorizationCode);
 
       if (!record || record.expiresAt <= Date.now()) {
+        log(
+          `✗ OAuth code exchange failed: invalid or expired authorization code (client=${client.client_id})`
+        );
         throw new InvalidGrantError("Invalid or expired authorization code");
       }
       if (record.clientId !== client.client_id) {
+        log(
+          `✗ OAuth code exchange failed: client mismatch (req=${client.client_id}, owner=${record.clientId})`
+        );
         throw new InvalidGrantError("Authorization code belongs to another client");
       }
       if (
         redirectUri !== undefined &&
         !redirectUriMatches(redirectUri, record.redirectUri)
       ) {
+        log(
+          `✗ OAuth code exchange failed: redirect_uri mismatch (client=${client.client_id})`
+        );
         throw new InvalidGrantError("redirect_uri mismatch");
       }
 
       const resolvedResource = validateRequestedResource(resource);
       if (resolvedResource !== record.resource) {
+        log(
+          `✗ OAuth code exchange failed: resource mismatch (req=${resolvedResource}, expected=${record.resource})`
+        );
         throw new InvalidTargetError("resource mismatch");
       }
 
@@ -814,7 +836,7 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
 
       return {
         access_token: accessToken,
-        token_type: "Bearer",
+        token_type: "bearer",
         expires_in: options.accessTokenTtlSec,
         refresh_token: refreshToken,
         scope: record.scopes.join(" "),
@@ -831,20 +853,38 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
       const existing = store.getRefreshToken(refreshToken);
       const nowSec = Math.floor(Date.now() / 1000);
 
-      if (!existing || existing.expiresAt <= nowSec) {
+      if (!existing) {
+        log(
+          `✗ OAuth refresh failed: refresh token not found or revoked (client=${client.client_id})`
+        );
+        throw new InvalidGrantError("Invalid or expired refresh token");
+      }
+      if (existing.expiresAt <= nowSec) {
+        log(
+          `✗ OAuth refresh failed: refresh token expired ${nowSec - existing.expiresAt}s ago (client=${client.client_id})`
+        );
         throw new InvalidGrantError("Invalid or expired refresh token");
       }
       if (existing.clientId !== client.client_id) {
+        log(
+          `✗ OAuth refresh failed: client mismatch (req=${client.client_id}, owner=${existing.clientId})`
+        );
         throw new InvalidGrantError("Refresh token belongs to another client");
       }
 
       const resolvedResource = validateRequestedResource(resource);
       if (resolvedResource !== existing.resource) {
+        log(
+          `✗ OAuth refresh failed: resource mismatch (req=${resolvedResource}, expected=${existing.resource})`
+        );
         throw new InvalidTargetError("resource mismatch");
       }
 
+      const cleanedScopes = scopes?.map((s) => s.trim()).filter(Boolean);
       const grantedScopes =
-        scopes && scopes.length > 0 ? scopes : existing.scopes;
+        cleanedScopes && cleanedScopes.length > 0
+          ? cleanedScopes
+          : existing.scopes;
 
       // Per Google Connected Apps Persistent Linking guidance:
       // DO NOT rotate the refresh token; keep the same token and extend its expiration.
@@ -865,12 +905,12 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
       });
 
       log(
-        `✓ OAuth refreshed access token for ${client.client_name ?? client.client_id}`
+        `✓ OAuth refreshed access token for ${client.client_name ?? client.client_id} (access TTL ${options.accessTokenTtlSec}s)`
       );
 
       return {
         access_token: newAccessToken,
-        token_type: "Bearer",
+        token_type: "bearer",
         expires_in: options.accessTokenTtlSec,
         refresh_token: existing.token,
         scope: grantedScopes.join(" "),
@@ -880,18 +920,28 @@ export function createOAuthBundle(options: OAuthSetupOptions): MountedOAuthBundl
     async verifyAccessToken(token: string): Promise<AuthInfo> {
       const record = store.getAccessToken(token);
       if (!record) {
+        log("✗ OAuth bearer rejected: unknown or revoked access token");
         throw new InvalidTokenError("Invalid or revoked access token");
       }
       const nowSec = Math.floor(Date.now() / 1000);
-      if (record.expiresAt <= nowSec) {
+      const effectiveExpiresAt = record.expiresAt + accessTokenGraceSec;
+      if (effectiveExpiresAt <= nowSec) {
+        log(
+          `✗ OAuth bearer rejected: access token expired ${nowSec - record.expiresAt}s ago (grace ${accessTokenGraceSec}s, client=${record.clientId})`
+        );
         store.pruneExpired();
         throw new InvalidTokenError("Access token expired");
+      }
+      if (record.expiresAt <= nowSec) {
+        log(
+          `! OAuth bearer accepted within grace window (+${nowSec - record.expiresAt}s past expiry, client=${record.clientId})`
+        );
       }
       return {
         token: record.token,
         clientId: record.clientId,
         scopes: record.scopes,
-        expiresAt: record.expiresAt,
+        expiresAt: effectiveExpiresAt,
         resource: new URL(record.resource),
       };
     },
