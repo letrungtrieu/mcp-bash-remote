@@ -16,6 +16,8 @@ import {
   type MountedOAuthBundle,
   type StaticOAuthClientConfig,
 } from "./oauth.js";
+import fs from "node:fs";
+import { MediaTokenStore, prepareLocalImage, type ImageToolConfig } from "./image.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +57,16 @@ const WORKSPACE_DIR = path.resolve(
     : os.homedir()
 );
 const CMD_TIMEOUT_MS = envPositiveInt("CMD_TIMEOUT_MS", 15_000);
+const IMAGE_ALLOWED_DIRS = envCsv("IMAGE_ALLOWED_DIRS");
+const IMAGE_MAX_BYTES = envPositiveInt("IMAGE_MAX_BYTES", 15 * 1024 * 1024);
+const IMAGE_URL_TTL_SEC = envPositiveInt("IMAGE_URL_TTL_SEC", 300);
+const IMAGE_CONFIG: ImageToolConfig = {
+  workspaceDir: WORKSPACE_DIR,
+  extraAllowedDirs: IMAGE_ALLOWED_DIRS,
+  maxBytes: IMAGE_MAX_BYTES,
+  defaultTtlSec: IMAGE_URL_TTL_SEC,
+};
+const mediaTokens = new MediaTokenStore();
 const LOG_OUTPUT = envStr("LOG_OUTPUT") === "1";
 const TAILSCALE_FUNNEL =
   envStr("TAILSCALE_FUNNEL") !== "0" &&
@@ -73,6 +85,7 @@ const AUTH_MODE: "oauth" | "secret" = rawAuthMode;
 const MCP_SECRET =
   envStr("MCP_SECRET") ?? crypto.randomBytes(24).toString("hex");
 const PUBLIC_ORIGIN = envStr("PUBLIC_ORIGIN")?.replace(/\/+$/, "");
+let activePublicOrigin: string | null = PUBLIC_ORIGIN ?? null;
 const OAUTH_PASSWORD = envStr("OAUTH_PASSWORD");
 const OAUTH_STATE_FILE = path.resolve(
   envStr("OAUTH_STATE_FILE") ?? path.join(process.cwd(), ".oauth-state.json")
@@ -133,7 +146,7 @@ function createMcpServer(): McpServer {
       version: "1.0.0",
     },
     {
-      instructions: `Remote bash workspace server anchored at ${WORKSPACE_DIR}. Provides shell access inside the local workspace for inspecting files, searching code, checking git state, and running developer commands. Prefer read-only inspection commands unless the user explicitly asks to modify files or run mutating commands.`,
+      instructions: `Remote bash workspace server anchored at ${WORKSPACE_DIR}. Provides shell access inside the local workspace for inspecting files, searching code, checking git state, running developer commands, and viewing local images/screenshots via read_image (allowed in ${WORKSPACE_DIR} and /tmp by default). Prefer read-only inspection commands unless the user explicitly asks to modify files or run mutating commands.`,
     }
   );
 
@@ -237,6 +250,84 @@ function createMcpServer(): McpServer {
     }
   );
 
+  server.registerTool(
+    "read_image",
+    {
+      title: "Read Local Image URL",
+      description: `Expose a local image (PNG, JPEG, WebP, GIF) from ${WORKSPACE_DIR} or /tmp (and any IMAGE_ALLOWED_DIRS) via a temporary signed HTTPS URL on this server (default TTL ${IMAGE_URL_TTL_SEC}s) and return the link as plain text.`,
+      inputSchema: {
+        path: z
+          .string()
+          .min(1)
+          .describe(
+            "Image file path (relative to workspace or absolute path inside workspace or /tmp)"
+          ),
+        ttl_sec: z
+          .number()
+          .int()
+          .min(30)
+          .max(1800)
+          .optional()
+          .describe(
+            `Optional link lifetime in seconds (30..1800, default: ${IMAGE_URL_TTL_SEC})`
+          ),
+      },
+      annotations: {
+        title: "Read Local Image URL",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ path: imagePath, ttl_sec }) => {
+      const id = ++callSeq;
+      const startedAt = performance.now();
+      console.log(
+        `${color.dim}[${ts()}]${color.reset} ${color.cyan}▶ #${id} read_image${color.reset} ${imagePath}`
+      );
+      try {
+        const origin = activePublicOrigin ?? `http://127.0.0.1:${PORT}`;
+        const prepared = await prepareLocalImage(imagePath, IMAGE_CONFIG);
+        const ttl = ttl_sec ?? IMAGE_CONFIG.defaultTtlSec;
+        const { token } = mediaTokens.create(prepared, ttl);
+        const url = `${origin}/media/${token}`;
+        const ms = Math.round(performance.now() - startedAt);
+        const dims =
+          prepared.width && prepared.height
+            ? `${prepared.width}x${prepared.height}, `
+            : "";
+        const kb = (prepared.bytes / 1024).toFixed(1);
+        console.log(
+          `${color.dim}[${ts()}]${color.reset} ${color.green}✓ #${id} OK${color.reset} ${color.dim}(${ms}ms, ${dims}${kb} KB, ttl=${ttl}s)${color.reset}`
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `URL: ${url}`,
+                `Path: ${prepared.realPath}`,
+                `Info: ${dims}${kb} KB, ${prepared.mimeType}`,
+                `Expires in: ${ttl}s`,
+              ].join("\n"),
+            },
+          ],
+        };
+      } catch (err) {
+        const ms = Math.round(performance.now() - startedAt);
+        const message = (err as Error).message;
+        console.log(
+          `${color.dim}[${ts()}]${color.reset} ${color.red}✗ #${id} ERR${color.reset} ${color.dim}(${ms}ms)${color.reset} ${message}`
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: message }],
+        };
+      }
+    }
+  );
+
   return server;
 }
 
@@ -308,7 +399,12 @@ app.use((req, res, next) => {
     if (!isError && !isOAuthPath) return;
 
     const ms = Math.round(performance.now() - startedAt);
-    const safePath = AUTH_MODE === "secret" && reqPath === MCP_PATH ? "/mcp/<secret>" : reqPath;
+    const safePath =
+      AUTH_MODE === "secret" && reqPath === MCP_PATH
+        ? "/mcp/<secret>"
+        : reqPath.startsWith("/media/")
+          ? "/media/<token>"
+          : reqPath;
     const uaRaw = req.get("user-agent") ?? "";
     const ua = uaRaw.length > 48 ? `${uaRaw.slice(0, 48)}...` : uaRaw;
 
@@ -408,6 +504,29 @@ function initializeOAuth(origin: string): MountedOAuthBundle {
   });
   return oauthBundle;
 }
+
+// Serve temporary signed image links before OAuth catch-all routing.
+app.get("/media/:token", (req, res) => {
+  const token = req.params.token;
+  const record = mediaTokens.resolve(token);
+  if (!record) {
+    res.status(404).type("text/plain").send("Image link not found or expired.");
+    return;
+  }
+  res.setHeader("Content-Type", record.mimeType);
+  res.setHeader("Content-Length", String(record.bytes));
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  const stream = fs.createReadStream(record.realPath);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      res.status(404).type("text/plain").send("Image file no longer available.");
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+});
 
 if (AUTH_MODE === "oauth") {
   if (PUBLIC_ORIGIN) {
@@ -535,6 +654,9 @@ const httpServer = app.listen(PORT, "127.0.0.1", () => {
     port: PORT,
     httpsPort: TAILSCALE_HTTPS_PORT,
     onReady: (publicOrigin) => {
+      if (!activePublicOrigin) {
+        activePublicOrigin = publicOrigin.replace(/\/+$/, "");
+      }
       if (AUTH_MODE === "oauth" && !oauthBundle) {
         initializeOAuth(publicOrigin);
       }
