@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::bash_runner::{execute_workspace_bash, resolve_safe_workspace_dir};
 use crate::config::AuthMode;
 use crate::media_store::prepare_local_image;
+use crate::upload_store::prepare_upload_target;
 use crate::oauth_routes::verify_bearer_auth;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -77,7 +78,7 @@ pub async fn mcp_post(
         "initialize" => handle_initialize(&app, req_id, &rpc_req.params),
         "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
         "tools/list" => handle_tools_list(&app, req_id),
-        "tools/call" => handle_tools_call(&app, req_id, &rpc_req.params).await,
+        "tools/call" => handle_tools_call(&app, &headers, req_id, &rpc_req.params).await,
         other => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -97,7 +98,7 @@ fn handle_initialize(app: &AppState, req_id: Value, params: &Value) -> Value {
         .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     let workspace = app.config.workspace_dir.display();
     let instructions = format!(
-        "Remote bash workspace server anchored at {workspace}. Provides shell access inside the local workspace for inspecting files, searching code, checking git state, running developer commands, and viewing local images/screenshots via read_image (allowed in {workspace} and /tmp by default). Prefer read-only inspection commands unless the user explicitly asks to modify files or run mutating commands."
+        "Remote bash workspace server anchored at {workspace}. Provides shell access inside the local workspace for inspecting files, searching code, checking git state, running developer commands, viewing local images/screenshots via read_image, and pushing binary files via prepare_upload (allowed in {workspace} and /tmp by default). Prefer read-only inspection commands unless the user explicitly asks to modify files or run mutating commands."
     );
     json!({
         "jsonrpc": "2.0",
@@ -114,6 +115,8 @@ fn handle_initialize(app: &AppState, req_id: Value, params: &Value) -> Value {
 fn handle_tools_list(app: &AppState, req_id: Value) -> Value {
     let workspace = app.config.workspace_dir.display();
     let default_ttl = app.config.image_url_ttl_sec;
+    let upload_ttl = app.config.upload_url_ttl_sec;
+    let upload_max_mb = (app.config.upload_max_bytes as f64) / (1024.0 * 1024.0);
     json!({
         "jsonrpc": "2.0",
         "id": req_id,
@@ -158,19 +161,46 @@ fn handle_tools_list(app: &AppState, req_id: Value) -> Value {
                         "idempotentHint": false,
                         "openWorldHint": false
                     }
+                },
+                {
+                    "name": "prepare_upload",
+                    "title": "Prepare Binary File Upload URL",
+                    "description": format!("Create a temporary single-use signed HTTPS upload URL (PUT/POST /upload/{{token}}) to push any binary file (PNG, ZIP, GLB, WAV, PDF, etc., max {upload_max_mb:.1} MB) into {workspace} or /tmp (and any UPLOAD_ALLOWED_DIRS). Upload via `curl -sS -X PUT -T <local_file> <url>`."),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "minLength": 1, "description": "Destination file path (relative to workspace or absolute path inside workspace or /tmp)" },
+                            "overwrite": { "type": "boolean", "description": "Whether to overwrite an existing file (default: true)" },
+                            "ttl_sec": { "type": "integer", "minimum": 30, "maximum": 1800, "description": format!("Optional link lifetime in seconds (30..1800, default: {upload_ttl})") }
+                        },
+                        "required": ["path"]
+                    },
+                    "annotations": {
+                        "title": "Prepare Binary File Upload URL",
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": false,
+                        "openWorldHint": false
+                    }
                 }
             ]
         }
     })
 }
 
-async fn handle_tools_call(app: &AppState, req_id: Value, params: &Value) -> Value {
+async fn handle_tools_call(
+    app: &AppState,
+    headers: &HeaderMap,
+    req_id: Value,
+    params: &Value,
+) -> Value {
     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
 
     match tool_name {
         "bash" => call_bash_tool(app, req_id, &arguments).await,
-        "read_image" => call_read_image_tool(app, req_id, &arguments).await,
+        "read_image" => call_read_image_tool(app, headers, req_id, &arguments).await,
+        "prepare_upload" => call_prepare_upload_tool(app, headers, req_id, &arguments).await,
         unknown => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -235,7 +265,12 @@ async fn call_bash_tool(app: &AppState, req_id: Value, arguments: &Value) -> Val
     })
 }
 
-async fn call_read_image_tool(app: &AppState, req_id: Value, arguments: &Value) -> Value {
+async fn call_read_image_tool(
+    app: &AppState,
+    headers: &HeaderMap,
+    req_id: Value,
+    arguments: &Value,
+) -> Value {
     let call_id = app.call_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let started_at = Instant::now();
     let Some(image_path) = arguments.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -253,7 +288,7 @@ async fn call_read_image_tool(app: &AppState, req_id: Value, arguments: &Value) 
         Ok(prepared) => {
             let (token, _) = app.media_store.create(&prepared, ttl_sec);
             let origin = app
-                .active_public_origin()
+                .resolve_request_origin(headers)
                 .unwrap_or_else(|| format!("http://127.0.0.1:{}", app.config.port));
             let signed_url = format!("{origin}/media/{token}");
             let elapsed_ms = started_at.elapsed().as_millis();
@@ -269,6 +304,69 @@ async fn call_read_image_tool(app: &AppState, req_id: Value, arguments: &Value) 
                 "URL: {signed_url}\nPath: {}\nInfo: {dims}{kb:.1} KB, {}\nExpires in: {ttl_sec}s",
                 prepared.real_path.display(),
                 prepared.mime_type
+            );
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "content": [{ "type": "text", "text": text }] }
+            })
+        }
+        Err(err_msg) => {
+            let elapsed_ms = started_at.elapsed().as_millis();
+            app.log_warn(&format!("✗ #{call_id} ERR ({elapsed_ms}ms) {err_msg}"));
+            tool_error_result(req_id, &err_msg)
+        }
+    }
+}
+
+
+async fn call_prepare_upload_tool(
+    app: &AppState,
+    headers: &HeaderMap,
+    req_id: Value,
+    arguments: &Value,
+) -> Value {
+    let call_id = app.call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let started_at = Instant::now();
+    let Some(dest_path) = arguments.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return tool_error_result(req_id, "Missing required string parameter: path");
+    };
+    let overwrite = arguments
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let ttl_sec = arguments
+        .get("ttl_sec")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(30, 1800))
+        .unwrap_or(app.config.upload_url_ttl_sec);
+
+    app.log_info(&format!("▶ #{call_id} prepare_upload {dest_path} (overwrite={overwrite})"));
+
+    match prepare_upload_target(dest_path, overwrite, &app.upload_config).await {
+        Ok(prepared) => {
+            let (token, _) = app.upload_store.create(&prepared, ttl_sec);
+            let origin = app
+                .resolve_request_origin(headers)
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", app.config.port));
+            let signed_url = format!("{origin}/upload/{token}");
+            let elapsed_ms = started_at.elapsed().as_millis();
+            let max_mb = (prepared.max_bytes as f64) / (1024.0 * 1024.0);
+            app.log_ok(&format!(
+                "✓ #{call_id} OK ({elapsed_ms}ms, ttl={ttl_sec}s -> {})",
+                prepared.target_path.display()
+            ));
+            let text = format!(
+                "URL: {signed_url}
+Method: PUT (or POST) with raw binary body
+Path: {}
+Max bytes: {} ({max_mb:.1} MB)
+Overwrite: {overwrite}
+Single-use: yes
+Expires in: {ttl_sec}s
+Example: curl -sS -X PUT -T /path/to/local.bin \"{signed_url}\"",
+                prepared.target_path.display(),
+                prepared.max_bytes
             );
             json!({
                 "jsonrpc": "2.0",

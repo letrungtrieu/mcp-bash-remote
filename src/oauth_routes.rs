@@ -17,8 +17,11 @@ use crate::oauth_store::{
 };
 
 /// RFC 9728 Protected Resource Metadata served at both root and resource-path suffixed URLs.
-pub async fn protected_resource_metadata(State(app): State<Arc<AppState>>) -> Response {
-    let Some(origin) = app.active_public_origin() else {
+pub async fn protected_resource_metadata(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(origin) = app.resolve_request_origin(&headers) else {
         return waiting_for_origin_response();
     };
     let resource_url = format!("{origin}{}", app.mcp_path);
@@ -33,8 +36,11 @@ pub async fn protected_resource_metadata(State(app): State<Arc<AppState>>) -> Re
 }
 
 /// RFC 8414 OAuth 2.1 Authorization Server Metadata consumed by Gemini Web / MCP clients.
-pub async fn authorization_server_metadata(State(app): State<Arc<AppState>>) -> Response {
-    let Some(origin) = app.active_public_origin() else {
+pub async fn authorization_server_metadata(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(origin) = app.resolve_request_origin(&headers) else {
         return waiting_for_origin_response();
     };
     let body = json!({
@@ -142,7 +148,7 @@ pub async fn token_post(
     headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
 ) -> Response {
-    let Some(origin) = app.active_public_origin() else {
+    let Some(origin) = app.resolve_request_origin(&headers) else {
         return waiting_for_origin_response();
     };
     let (client_id, client_secret) = extract_client_credentials(&headers, &params);
@@ -319,7 +325,7 @@ pub async fn revoke_post(
 
 /// Verify `Authorization: Bearer <token>` against the persistent OAuth store with grace window.
 pub fn verify_bearer_auth(app: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(origin) = app.active_public_origin() else {
+    let Some(origin) = app.resolve_request_origin(headers) else {
         return Err(waiting_for_origin_response());
     };
     let resource_metadata_url = format!(

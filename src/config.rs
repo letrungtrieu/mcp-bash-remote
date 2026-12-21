@@ -19,7 +19,7 @@ pub struct StaticOAuthClientConfig {
     pub redirect_uris: Vec<String>,
 }
 
-/// Self-healing Tailscale Funnel watchdog settings.
+/// Self-healing tunnel watchdog settings shared by Tailscale Funnel and Cloudflare Tunnel.
 #[derive(Debug, Clone)]
 pub struct WatchdogConfig {
     pub enabled: bool,
@@ -27,6 +27,28 @@ pub struct WatchdogConfig {
     pub probe_timeout_sec: u64,
     pub failure_threshold: u32,
     pub rebind_cooldown_sec: u64,
+}
+
+/// Locally-managed Cloudflare Tunnel settings (auto-created & DNS-routed via `cloudflared`).
+#[derive(Debug, Clone)]
+pub struct CloudflareTunnelConfig {
+    pub enabled: bool,
+    pub hostname: Option<String>,
+    pub tunnel_name: String,
+    pub config_file: PathBuf,
+    pub metrics_port: u16,
+}
+
+impl CloudflareTunnelConfig {
+    /// Return the HTTPS origin for Cloudflare Tunnel when enabled and configured.
+    pub fn public_origin(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        self.hostname
+            .as_ref()
+            .map(|host| format!("https://{host}"))
+    }
 }
 
 /// Runtime configuration parsed from `.env` and process environment.
@@ -38,9 +60,13 @@ pub struct ServerConfig {
     pub image_allowed_dirs: Vec<String>,
     pub image_max_bytes: u64,
     pub image_url_ttl_sec: u64,
+    pub upload_allowed_dirs: Vec<String>,
+    pub upload_max_bytes: u64,
+    pub upload_url_ttl_sec: u64,
     pub log_output: bool,
     pub tailscale_funnel: bool,
     pub tailscale_https_port: u16,
+    pub cloudflare: CloudflareTunnelConfig,
     pub auth_mode: AuthMode,
     pub mcp_secret: String,
     pub public_origin: Option<String>,
@@ -57,7 +83,7 @@ pub struct ServerConfig {
 impl ServerConfig {
     /// Load `.env` if present, then parse all server settings with safe defaults.
     pub fn from_env() -> Result<Self, String> {
-        // Ignore missing `.env` so systemd or shell-exported env vars work standalone.
+        // Ignore missing `.env` so shell-exported env vars work standalone.
         let _ = dotenvy::dotenv();
 
         let port = env_u16("PORT", 8767);
@@ -101,7 +127,38 @@ impl ServerConfig {
             }
         });
 
-        let tailscale_funnel = env_bool_default_true("TAILSCALE_FUNNEL");
+        let cloudflare_enabled = env_bool_default_false("CLOUDFLARE_TUNNEL");
+        // Disable Tailscale Funnel automatically when Cloudflare Tunnel is enabled unless explicitly opted in.
+        let tailscale_funnel = match env_trimmed("TAILSCALE_FUNNEL") {
+            Some(_) => env_bool_default_true("TAILSCALE_FUNNEL"),
+            None => !cloudflare_enabled,
+        };
+        let cloudflare_hostname = env_trimmed("CLOUDFLARE_HOSTNAME")
+            .map(|raw_host| normalize_cloudflare_hostname(&raw_host))
+            .filter(|host| !host.is_empty());
+
+        // Fail fast at startup so a typo or missing hostname does not silently leave Cloudflare inactive.
+        if cloudflare_enabled && cloudflare_hostname.is_none() {
+            return Err(
+                "CLOUDFLARE_TUNNEL=1 requires CLOUDFLARE_HOSTNAME (e.g. mcp.letrieu97.site)."
+                    .to_string(),
+            );
+        }
+
+        let cloudflare_config_file = match env_trimmed("CLOUDFLARE_CONFIG_FILE") {
+            Some(raw_path) => canonicalize_or_abs(&expand_tilde(&raw_path, &home_dir)),
+            None => cwd.join(".cloudflared.yml"),
+        };
+
+        let cloudflare = CloudflareTunnelConfig {
+            enabled: cloudflare_enabled,
+            hostname: cloudflare_hostname,
+            tunnel_name: env_trimmed("CLOUDFLARE_TUNNEL_NAME")
+                .unwrap_or_else(|| "mcp-bash-remote".to_string()),
+            config_file: cloudflare_config_file,
+            metrics_port: env_u16("CLOUDFLARE_METRICS_PORT", 28767),
+        };
+
         let watchdog = WatchdogConfig {
             enabled: env_bool_default_true("WATCHDOG_ENABLED"),
             interval_sec: env_u64_positive("WATCHDOG_INTERVAL_SEC", 60),
@@ -117,9 +174,13 @@ impl ServerConfig {
             image_allowed_dirs: env_csv("IMAGE_ALLOWED_DIRS"),
             image_max_bytes: env_u64_positive("IMAGE_MAX_BYTES", 15 * 1024 * 1024),
             image_url_ttl_sec: env_u64_positive("IMAGE_URL_TTL_SEC", 300),
+            upload_allowed_dirs: env_csv("UPLOAD_ALLOWED_DIRS"),
+            upload_max_bytes: env_u64_positive("UPLOAD_MAX_BYTES", 50 * 1024 * 1024),
+            upload_url_ttl_sec: env_u64_positive("UPLOAD_URL_TTL_SEC", 300),
             log_output: env_trimmed("LOG_OUTPUT").as_deref() == Some("1"),
             tailscale_funnel,
             tailscale_https_port: env_u16("TAILSCALE_HTTPS_PORT", 443),
+            cloudflare,
             auth_mode,
             mcp_secret,
             public_origin,
@@ -144,6 +205,21 @@ impl ServerConfig {
             AuthMode::Secret => format!("/mcp/{}", self.mcp_secret),
         }
     }
+}
+
+/// Strip optional URL scheme and trailing slashes so users can write either `mcp.example.com` or `https://mcp.example.com/`.
+fn normalize_cloudflare_hostname(raw_host: &str) -> String {
+    let without_scheme = raw_host
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw_host.trim().strip_prefix("http://"))
+        .unwrap_or(raw_host.trim());
+    without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
 }
 
 /// Expand a leading `~` or `~/` using the current user's home directory.
@@ -206,10 +282,17 @@ fn env_u64_non_negative(name: &str, fallback: u64) -> u64 {
 }
 
 fn env_bool_default_true(name: &str) -> bool {
-    match env_trimmed(name).as_deref() {
-        Some("0") | Some("false") | Some("FALSE") => false,
-        _ => true,
-    }
+    !matches!(
+        env_trimmed(name).as_deref(),
+        Some("0") | Some("false") | Some("FALSE")
+    )
+}
+
+fn env_bool_default_false(name: &str) -> bool {
+    matches!(
+        env_trimmed(name).as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    )
 }
 
 fn env_csv(name: &str) -> Vec<String> {
@@ -230,4 +313,21 @@ fn generate_hex_secret(byte_len: usize) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_cloudflare_hostname_variants() {
+        assert_eq!(
+            normalize_cloudflare_hostname("https://MCP.Letrieu97.site/mcp"),
+            "mcp.letrieu97.site"
+        );
+        assert_eq!(
+            normalize_cloudflare_hostname("  mcp.letrieu97.site/  "),
+            "mcp.letrieu97.site"
+        );
+    }
 }

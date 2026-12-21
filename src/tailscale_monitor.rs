@@ -8,6 +8,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, watch};
 
 use crate::AppState;
+use crate::cloudflare_monitor::CloudflareMonitorSnapshot;
 use crate::funnel_probe::{
     IngressProbeResult, check_tailscale_serve_funnel, extract_origin_host, extract_ts_net_origin,
     probe_direct_healthz, probe_funnel_ingress_ip, resolve_public_funnel_ips,
@@ -20,6 +21,7 @@ pub struct MonitorSnapshot {
     pub status: &'static str,
     pub uptime_sec: u64,
     pub public_origin: Option<String>,
+    pub public_origins: Vec<String>,
     pub funnel_enabled: bool,
     pub serve_config_ok: Option<bool>,
     pub ingress_probes: Vec<IngressProbeResult>,
@@ -28,6 +30,7 @@ pub struct MonitorSnapshot {
     pub last_probe_ok: Option<bool>,
     pub last_probe_unix: Option<u64>,
     pub last_rebind_reason: Option<String>,
+    pub cloudflare: CloudflareMonitorSnapshot,
 }
 
 /// Shared mutable metrics updated by the Tailscale Funnel supervisor and watchdog.
@@ -68,10 +71,12 @@ impl MonitorState {
 
     pub async fn snapshot(&self, app: &AppState) -> MonitorSnapshot {
         let metrics = self.inner.lock().await;
+        let cloudflare = app.cloudflare_monitor.snapshot(app).await;
         MonitorSnapshot {
             status: "ok",
             uptime_sec: self.started_at.elapsed().as_secs(),
             public_origin: app.active_public_origin(),
+            public_origins: app.allowed_public_origins(),
             funnel_enabled: app.config.tailscale_funnel,
             serve_config_ok: metrics.serve_config_ok,
             ingress_probes: metrics.ingress_probes.clone(),
@@ -80,6 +85,7 @@ impl MonitorState {
             last_probe_ok: metrics.last_probe_ok,
             last_probe_unix: metrics.last_probe_unix,
             last_rebind_reason: metrics.last_rebind_reason.clone(),
+            cloudflare,
         }
     }
 
@@ -181,7 +187,8 @@ pub async fn run_tailscale_supervisor(
                     break;
                 }
                 _ = probe_ticker.tick(), if app.config.watchdog.enabled => {
-                    let Some(origin) = app.active_public_origin() else {
+                    // Probe the discovered Tailscale origin specifically so Cloudflare doesn't mask Funnel health.
+                    let Some(origin) = app.tailscale_public_origin() else {
                         continue;
                     };
                     let Some(host) = extract_origin_host(&origin) else {
